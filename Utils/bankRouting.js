@@ -70,10 +70,10 @@ const ZENITH_PROFILE = {
   fullName:      'Zenith Bank Plc',
   // EMRAN's Zenith Bank account (from the approved Zenith payment instruction sample)
   debitAccount:  process.env.ZENITH_ACCOUNT_NUMBER || '1228727678',
-  // To: Falomo Roundabout branch  |  CC: Ogochukwu Okoyeuzu.
+  // To: Ogochukwu Okoyeuzu (was CC, now main)  |  CC: Falomo Roundabout branch (was main, now CC).
   // For a test send, set ZENITH_TO_EMAIL / ZENITH_CC_EMAIL on Render (comma-separated). The old ZENITH_EMAIL variable is no longer used.
-  to:            listOr(process.env.ZENITH_TO_EMAIL, ['ft.falomoroundabout204@zenithbank.com']),
-  cc:            listOr(process.env.ZENITH_CC_EMAIL, ['ogochukwu.okoyeuzu@zenithbank.com']),
+  to:            listOr(process.env.ZENITH_TO_EMAIL, ['ogochukwu.okoyeuzu@zenithbank.com']),
+  cc:            listOr(process.env.ZENITH_CC_EMAIL, ['ft.falomoroundabout204@zenithbank.com']),
 };
 
 const getBankProfile = (bankName, amount) => {

@@ -12,6 +12,7 @@ const { Resend }     = require('resend');
 const crypto         = require('crypto');
 const { TREASURER_SIG_B64, SECRETARY_SIG_B64 } = require('../Utils/signatures');
 const { generatePaymentPDF }                    = require('../Utils/generatePaymentPDF');
+const { sendBankInstruction }                  = require('../Utils/bankMailer');
 const { getBankProfile, isBankPending, letterBankName, TBC } = require('../Utils/bankRouting');
 const { getOfficerEmail, getOfficerEmailSafe, getExcoRecipients, getPositionHolders, matchesOffice, isEmail } = require('../Utils/officers');
 
@@ -545,8 +546,8 @@ const treasurerAction = asyncHandler(async (req, res) => {
   //   (addresses live in Utils/bankRouting.js)
   //   Rule (Utils/bankRouting.js): UBA/Zenith beneficiaries stay with their own bank; other banks above N100,000 -> UBA, else Zenith.
   // The Treasurer is always copied for EMRAN records.
+  // Sent from the registered annuitants Gmail via the Gmail API (Utils/bankMailer.js) so the bank accepts it. Never throws.
   const letterEmailPayload = {
-    from:    'EMRAN Secretariat <noreply@emran.center>',
     to:      bankProfile.to,
     cc:      [...bankProfile.cc, treasurerCopy].filter(Boolean),
     subject: `Payment Instruction — ${pr.requestRef} — N${Number(pr.amount).toLocaleString()}`,
@@ -564,14 +565,17 @@ const treasurerAction = asyncHandler(async (req, res) => {
   if (pdfBuffer) {
     letterEmailPayload.attachments = [{
       filename:    `Payment_Instruction_${pr.requestRef}.pdf`,
-      content:     pdfBuffer.toString('base64'),
+      content:     pdfBuffer,
       contentType: 'application/pdf',
     }];
   }
 
-  await resend.emails.send(letterEmailPayload);
+  const bankMail = await sendBankInstruction(letterEmailPayload);
+  if (!bankMail.ok) {
+    console.error(`[BANK MAIL] ${pr.requestRef}: instruction NOT delivered to bank — resend manually. Reason: ${bankMail.error}`);
+  }
 
-  res.json({ success: true, message: 'Payment completed and financial log created', paymentRequest: pr, financialLog: log });
+  res.json({ success: true, message: 'Payment completed and financial log created', paymentRequest: pr, financialLog: log, bankEmailSent: bankMail.ok });
 });
 
 /* ════════════════════════════════════════════════════════════════════════════
