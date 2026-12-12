@@ -22,7 +22,12 @@ const adminSchema = new mongoose.Schema({
     fullname: { type: String, required: true },
     email: { type: String, required: true },
     phone: { type: String, required: true },
-    paymentToken: { type: String, required: true },
+    // Proof of payment: a 6-digit reference code, a receipt (image or PDF on Cloudinary), or both.
+    // At least one is supplied by the submit endpoint, so neither is individually required here.
+    paymentToken: { type: String, default: '' },
+    receiptUrl: { type: String, default: '' },
+    receiptKind: { type: String, enum: ['image', 'pdf', ''], default: '' },
+    receiptPublicId: { type: String, default: '' },
     year: { type: Boolean },
   requestedAt: { type: Date, default: Date.now },
   }],

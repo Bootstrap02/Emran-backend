@@ -1,17 +1,17 @@
-
-
 // Utils/milestoneBirthdayReminder.js
 // SEPARATE from checkBirthdays — do NOT touch the existing function.
-// This sends a 4-day advance notice for upcoming milestone birthdays.
-// Runs daily at 8 AM Africa/Lagos via cron.
-// Also exportable as checkMilestoneUpcoming for manual button trigger.
 //
-// FIX (v2): overflow-x:auto on a wide table is unreliable in mobile email
-// clients (Gmail app / Apple Mail intercept the swipe as "next email"
-// instead of scrolling the div). Replaced the wide table with a stacked
-// card per member — Name as the card header, then Age / Email / Phone /
-// Benefit each on their own row. Nothing to scroll sideways, so every
-// field is always visible regardless of screen width or email client.
+// Advance notice for upcoming MILESTONE birthdays (70, 80, 90, 100).
+//
+// "4 days AND BELOW": every run alerts for milestone birthdays that are 0–4 days away (not only exactly 4).
+// So if the server was asleep on the 4-day mark, the next run (at 3 days, 2 days …) still sends the alert.
+//
+// To keep that from emailing the same member on day 4, 3, 2, 1 and 0, each alert is recorded on the member
+// (user.milestoneAlertsSent, "birthdayYear|age") after the email is SUCCESSFULLY sent:
+//   * Cron / startup catch-up  -> only members not yet alerted for that birthday.
+//   * Manual button (admin)    -> re-sends everyone in the 0–4 day window, regardless of what was sent before.
+//
+// Email layout: stacked card per member (no wide table — mobile email clients can't scroll one sideways).
 
 const cron       = require('node-cron');
 const { Resend } = require('resend');
@@ -19,11 +19,14 @@ const User       = require('../Models/fortuneUsersModel');
 
 const resend = new Resend(process.env.EMRAN_RESEND_API_KEY);
 
-const BEATRICE_EMAIL  = process.env.BEATRICE_EMAIL   || 'boathekame@gmail.com';
+const BEATRICE_EMAIL   = process.env.BEATRICE_EMAIL   || 'boathekame@gmail.com';
 const ANNUITANTS_EMAIL = 'emranannuitants@gmail.com';
-const UNCLE_EMAIL     = 'fxudegbu@gmail.com';
+const UNCLE_EMAIL      = 'fxudegbu@gmail.com';
 
 const MILESTONE_AGES = [70, 80, 90, 100];   // 60 is NOT a milestone age
+const WINDOW_DAYS    = 4;                   // alert when the birthday is this many days away OR FEWER
+const LAGOS_TZ       = 'Africa/Lagos';
+const DAY_MS         = 86400000;
 
 const MILESTONE_BENEFITS = {
   70:  '&#8358;50,000',
@@ -32,54 +35,47 @@ const MILESTONE_BENEFITS = {
   100: '&#8358;100,000',
 };
 
-// ── Core function ─────────────────────────────────────────────────────────────
-const checkMilestoneUpcoming = async (req, res) => {
-  try {
-    const today  = new Date();
-    const target = new Date(today);
-    target.setDate(today.getDate() + 4); // 4 days from now
+const escapeHtml = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
-    const targetDay   = target.getDate();
-    const targetMonth = target.getMonth() + 1;
-    const targetYear  = target.getFullYear();
+// Today's CALENDAR date in Lagos, as UTC-midnight milliseconds (so day arithmetic is exact).
+const todayInLagos = (now = new Date()) => {
+  const [y, m, d] = new Intl.DateTimeFormat('en-CA', { timeZone: LAGOS_TZ, year: 'numeric', month: '2-digit', day: '2-digit' })
+    .format(now).split('-').map(Number);
+  return Date.UTC(y, m - 1, d);
+};
 
-    const members = await User.find({
-      dateOfBirth: { $exists: true, $ne: null },
-      role: 'member',
-    }).select('fullname email phone dateOfBirth');
+const dayLabel = (n) => (n === 0 ? 'today' : n === 1 ? 'tomorrow' : `in ${n} days`);
 
-    const upcoming = members.filter(m => {
-      const dob = new Date(m.dateOfBirth);
-      const age = targetYear - dob.getFullYear();
-      if (!MILESTONE_AGES.includes(age)) return false;
-      return dob.getDate() === targetDay && (dob.getMonth() + 1) === targetMonth;
-    });
-
-    if (upcoming.length === 0) {
-      console.log('[Milestone Reminder] No milestone birthdays in 4 days');
-      if (res && typeof res.json === 'function') {
-        return res.json({ success: true, message: 'No milestone birthdays in 4 days', count: 0 });
-      }
-      return;
+// Pure function: which of these members have a milestone birthday 0..windowDays days from `todayUtc`?
+// Date of birth is a date-only value stored at UTC midnight, so it is read in UTC (see Utils/dateOnly.js).
+const findUpcoming = (members, todayUtc, windowDays = WINDOW_DAYS) => {
+  const thisYear = new Date(todayUtc).getUTCFullYear();
+  const out = [];
+  for (const m of members) {
+    const dob = new Date(m.dateOfBirth);
+    if (isNaN(dob.getTime())) continue;
+    // Check this year and next, so a window that crosses 31 Dec → 1 Jan still works.
+    for (const year of [thisYear, thisYear + 1]) {
+      const age = year - dob.getUTCFullYear();
+      if (!MILESTONE_AGES.includes(age)) continue;
+      const birthday = Date.UTC(year, dob.getUTCMonth(), dob.getUTCDate());
+      const daysAway = Math.round((birthday - todayUtc) / DAY_MS);
+      if (daysAway < 0 || daysAway > windowDays) continue;
+      out.push({ member: m, age, year, daysAway, birthday, key: `${year}|${age}` });
     }
+  }
+  return out.sort((a, b) => a.daysAway - b.daysAway || String(a.member.fullname).localeCompare(String(b.member.fullname)));
+};
 
-    const dateStr = target.toLocaleDateString('en-GB', {
-      weekday: 'long', day: 'numeric', month: 'long', year: 'numeric',
-    });
+const buildEmail = (upcoming) => {
+  const labelStyle = 'padding:8px 16px;font-size:12px;color:#888;';
+  const valueStyle = 'padding:8px 16px;font-size:13px;text-align:right;color:#1f2937;word-break:break-all;';
+  const fmt = (ms) => new Date(ms).toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
 
-    // One "card" per member — a small header row (name) followed by a
-    // label/value row for each field. Two columns only (label + value),
-    // so it always fits the screen width — no horizontal scrolling needed.
-    const labelStyle = 'padding:8px 16px;font-size:12px;color:#888;';
-    const valueStyle = 'padding:8px 16px;font-size:13px;text-align:right;color:#1f2937;word-break:break-all;';
-
-    const cards = upcoming.map(m => {
-      const age     = targetYear - new Date(m.dateOfBirth).getFullYear();
-      const benefit = MILESTONE_BENEFITS[age] || 'N/A';
-      return `
+  const cards = upcoming.map(({ member: m, age, daysAway, birthday }) => `
         <div style="background:#fff;border-radius:8px;margin-bottom:14px;overflow:hidden;border:1px solid #e5e7eb;">
           <div style="background:#001F5B;padding:12px 16px;">
-            <span style="color:#fff;font-weight:bold;font-size:14px;">${m.fullname}</span>
+            <span style="color:#fff;font-weight:bold;font-size:14px;">${escapeHtml(m.fullname)}</span>
           </div>
           <table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;">
             <tr>
@@ -87,38 +83,41 @@ const checkMilestoneUpcoming = async (req, res) => {
               <td style="${valueStyle}font-weight:bold;color:#001F5B;">${age}</td>
             </tr>
             <tr style="background:#f9fafb;">
-              <td style="${labelStyle}">Email</td>
-              <td style="${valueStyle}">${m.email}</td>
+              <td style="${labelStyle}">Birthday</td>
+              <td style="${valueStyle}">${escapeHtml(fmt(birthday))} (<strong>${dayLabel(daysAway)}</strong>)</td>
             </tr>
             <tr>
-              <td style="${labelStyle}">Phone</td>
-              <td style="${valueStyle}">${m.phone || 'N/A'}</td>
+              <td style="${labelStyle}">Email</td>
+              <td style="${valueStyle}">${escapeHtml(m.email)}</td>
             </tr>
             <tr style="background:#f9fafb;">
+              <td style="${labelStyle}">Phone</td>
+              <td style="${valueStyle}">${escapeHtml(m.phone || 'N/A')}</td>
+            </tr>
+            <tr>
               <td style="${labelStyle}">Benefit</td>
-              <td style="${valueStyle}font-weight:bold;color:#E30613;">${benefit}</td>
+              <td style="${valueStyle}font-weight:bold;color:#E30613;">${MILESTONE_BENEFITS[age] || 'N/A'}</td>
             </tr>
           </table>
-        </div>`;
-    }).join('');
+        </div>`).join('');
 
-    const html = `
+  const n = upcoming.length;
+  const html = `
 <div style="font-family:Arial,sans-serif;max-width:700px;margin:0 auto;border:1px solid #e5e7eb;border-radius:8px;overflow:hidden;">
   <div style="background:#001F5B;padding:24px 32px;">
-    <h2 style="color:#fff;margin:0;font-size:20px;">EMRAN — 4-Day Milestone Birthday Alert</h2>
+    <h2 style="color:#fff;margin:0;font-size:20px;">EMRAN — Milestone Birthday Alert</h2>
   </div>
   <div style="padding:32px;background:#f9fafb;">
     <p style="font-size:15px;">Dear EMRAN EXCOS ,</p>
     <p style="font-size:14px;">
-      The following <strong>${upcoming.length}</strong> member${upcoming.length > 1 ? 's' : ''} will
-      celebrate a <strong>milestone birthday</strong> in <strong>4 days</strong> on
-      <strong>${dateStr}</strong>:
+      The following <strong>${n}</strong> member${n > 1 ? 's' : ''} will celebrate a <strong>milestone birthday</strong>
+      within the next <strong>${WINDOW_DAYS} days</strong>:
     </p>
 
     <div style="margin:16px 0;">${cards}</div>
 
     <p style="font-size:13px;color:#888;margin-top:16px;">
-      This is an automated 4-day advance notice from the EMRAN Portal.<br/>
+      This is an automated advance notice from the EMRAN Portal.<br/>
       Please initiate the milestone payment request process via the Admin Portal.
     </p>
   </div>
@@ -127,41 +126,86 @@ const checkMilestoneUpcoming = async (req, res) => {
   </div>
 </div>`;
 
-    await resend.emails.send({
+  const days = [...new Set(upcoming.map(u => u.daysAway))];
+  const when = days.length === 1 ? dayLabel(days[0]) : `within ${WINDOW_DAYS} days`;
+  const subject = `EMRAN: ${n} Milestone Birthday${n > 1 ? 's' : ''} ${when} — ${fmt(upcoming[0].birthday)}`;
+  return { html, subject };
+};
+
+let running = false;   // stops the 8 AM cron and the startup catch-up from sending twice at the same moment
+
+// ── Core function ─────────────────────────────────────────────────────────────
+// Called by cron / startup with (req = {}, res = null)  -> only NEW alerts (not already sent)
+// Called by the admin button with a real res            -> re-sends everyone in the 0–4 day window
+const checkMilestoneUpcoming = async (req, res, opts = {}) => {
+  const manual = Boolean(res && typeof res.json === 'function');
+  const reply = (status, body) => { if (manual) { if (status !== 200) res.status(status); res.json(body); } };
+
+  if (running) {
+    console.log('[Milestone Reminder] Another check is already running — skipping');
+    return reply(200, { success: true, message: 'A milestone check is already running. Please try again in a minute.', count: 0 });
+  }
+  running = true;
+
+  try {
+    const todayUtc = todayInLagos(opts.now || new Date());
+
+    const members = await User.find({
+      dateOfBirth: { $exists: true, $ne: null },
+      role: 'member',
+    }).select('fullname email phone dateOfBirth milestoneAlertsSent');
+
+    const inWindow = findUpcoming(members, todayUtc);
+    const upcoming = manual ? inWindow : inWindow.filter(u => !(u.member.milestoneAlertsSent || []).includes(u.key));
+
+    if (upcoming.length === 0) {
+      const msg = manual
+        ? `No milestone birthdays in the next ${WINDOW_DAYS} days`
+        : `No new milestone birthdays within ${WINDOW_DAYS} days (nothing to alert)`;
+      console.log(`[Milestone Reminder] ${msg}`);
+      return reply(200, { success: true, message: msg, count: 0 });
+    }
+
+    const { html, subject } = buildEmail(upcoming);
+    const { error } = await resend.emails.send({
       from:    'EMRAN Portal <noreply@emran.center>',
       to:      [BEATRICE_EMAIL],
-      cc:      [ANNUITANTS_EMAIL, UNCLE_EMAIL, 'nellievision@gmail.com' ],
-      subject: `EMRAN: ${upcoming.length} Milestone Birthday${upcoming.length > 1 ? 's' : ''} in 4 Days — ${dateStr}`,
+      cc:      [ANNUITANTS_EMAIL, UNCLE_EMAIL, 'nellievision@gmail.com'],
+      subject,
       html,
     });
+    // Resend reports failures in `error` instead of throwing. Treat that as a failure so nothing is marked as
+    // sent — the next run (tomorrow, or the next restart) tries again while the birthday is still in the window.
+    if (error) throw new Error(error.message || 'Email provider rejected the message');
 
-    console.log(`[Milestone Reminder] 4-day notice sent — ${upcoming.length} member(s)`);
-
-    if (res && typeof res.json === 'function') {
-      res.json({
-        success: true,
-        message: `4-day milestone reminder sent for ${upcoming.length} member(s)`,
-        count:   upcoming.length,
-        members: upcoming.map(m => m.fullname),
-      });
+    // Only now, after a successful send, remember what was alerted.
+    for (const u of upcoming) {
+      await User.updateOne({ _id: u.member._id }, { $addToSet: { milestoneAlertsSent: u.key } });
     }
+
+    console.log(`[Milestone Reminder] Notice sent — ${upcoming.length} member(s): ${upcoming.map(u => `${u.member.fullname} (${dayLabel(u.daysAway)})`).join(', ')}`);
+    return reply(200, {
+      success: true,
+      message: `Milestone reminder sent for ${upcoming.length} member(s)`,
+      count:   upcoming.length,
+      members: upcoming.map(u => u.member.fullname),
+    });
   } catch (err) {
     console.error('[Milestone Reminder] Error:', err.message);
-    if (res && typeof res.json === 'function') {
-      res.status(500).json({ success: false, message: err.message });
-    }
+    return reply(500, { success: false, message: err.message });
+  } finally {
+    running = false;
   }
 };
 
 // ── Cron — runs daily at 8 AM Africa/Lagos ───────────────────────────────────
 const scheduleMilestoneReminder = () => {
   cron.schedule('0 8 * * *', async () => {
-    console.log('[Cron] Running 4-day milestone birthday check...');
+    console.log('[Cron] Running milestone birthday check (0–4 days ahead)...');
     await checkMilestoneUpcoming({}, null);
-  }, { scheduled: true, timezone: 'Africa/Lagos' });
+  }, { scheduled: true, timezone: LAGOS_TZ });
 
-  console.log('[Cron] 4-day milestone reminder scheduled — 8 AM daily Africa/Lagos');
+  console.log('[Cron] Milestone reminder scheduled — 8 AM daily Africa/Lagos (alerts for birthdays 4 days away or fewer)');
 };
 
-module.exports = { checkMilestoneUpcoming, scheduleMilestoneReminder };
-
+module.exports = { checkMilestoneUpcoming, scheduleMilestoneReminder, _internals: { findUpcoming, todayInLagos, WINDOW_DAYS } };

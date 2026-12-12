@@ -7,6 +7,7 @@ const jwt = require('jsonwebtoken');
 const bcrypt = require('bcrypt');
 const crypto = require('crypto');
 const { parseDateOnly } = require('../Utils/dateOnly');
+const { uploadReceipt } = require('../Utils/cloudinary');
 const { isUnderMinAge, MIN_AGE_MESSAGE } = require('../Utils/ageRule');
 const asyncHandler = require('express-async-handler');
 const { Resend } = require('resend');
@@ -60,6 +61,124 @@ const paymentConfirmation = asyncHandler(async (req, res) => {
     if (error) console.error('Resend error (paymentConfirmation):', error);
   } catch (err) { console.error('Email error:', err); }
   res.json({ message: 'Payment confirmation submitted successfully. Admin will verify shortly.' });
+});
+
+/* ================================================================
+   PUBLIC DUES PAGE  (no login, no URL params)
+   The Mobilretirees "Pay your dues" page is open to everyone, so these two endpoints are public:
+
+   GET  /mobilcreateuser/searchmembers?name=Emeka
+        Finds members by FIRST NAME (matches anywhere in the full name) and returns only what the
+        page needs to let a person pick themselves: id, full name and a masked email hint.
+        Phone numbers, dues history and everything else stay private.
+
+   POST /mobilcreateuser/submitduesproof      (multipart/form-data)
+        Fields: userId, token (optional 6 digits), receipt (optional image or PDF file).
+        EITHER the receipt OR the 6-digit code is enough — both is fine too.
+================================================================ */
+const PAYER_ROLES = ['member', 'prospectiveMember'];
+const OBJECT_ID_RE = /^[a-f\d]{24}$/i;
+const TOKEN_RE = /^\d{6}$/;
+const MAX_SEARCH_RESULTS = 30;
+
+const escapeRegex = (str) => String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const escapeHtml = (str) => String(str ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+// "emeka.okafor@gmail.com" -> "em***@gmail.com"  (just enough to tell two people with the same name apart)
+const maskEmail = (email) => {
+  const [local = '', domain = ''] = String(email || '').split('@');
+  if (!domain) return '';
+  return `${local.slice(0, Math.min(2, local.length))}***@${domain}`;
+};
+
+const searchMembersByName = asyncHandler(async (req, res) => {
+  const first = String(req.query.name || '').trim().split(/\s+/)[0] || '';   // first name only — extra words are ignored
+  if (first.length < 2) return res.status(400).json({ message: 'Please type your first name (at least 2 letters).' });
+  if (first.length > 40) return res.status(400).json({ message: 'That name is too long. Please type just your first name.' });
+
+  const found = await User.find({ fullname: { $regex: escapeRegex(first), $options: 'i' }, role: { $in: PAYER_ROLES } })
+    .select('_id fullname email')
+    .sort({ fullname: 1 })
+    .limit(MAX_SEARCH_RESULTS + 1)
+    .lean();
+
+  const truncated = found.length > MAX_SEARCH_RESULTS;
+  const users = found.slice(0, MAX_SEARCH_RESULTS).map(u => ({ _id: u._id, fullname: u.fullname, emailHint: maskEmail(u.email) }));
+  res.json({ success: true, count: users.length, truncated, users });
+});
+
+const submitDuesProof = asyncHandler(async (req, res) => {
+  const userId = String(req.body?.userId || '').trim();
+  const token = String(req.body?.token || '').trim();
+  const receipt = req.receipt || null;      // set by Middlewares/uploadReceipt.js when a valid image/PDF was sent
+
+  if (!OBJECT_ID_RE.test(userId)) return res.status(400).json({ message: 'Please search for your name and select yourself from the list.' });
+  if (!receipt && !token) return res.status(400).json({ message: 'Please upload your payment receipt (image or PDF) OR enter the 6-digit code. Either one is enough.' });
+  if (token && !TOKEN_RE.test(token)) return res.status(400).json({ message: 'The code must be exactly 6 digits.' });
+
+  const user = await User.findById(userId);
+  if (!user) return res.status(404).json({ message: 'We could not find that member. Please search for your name again.' });
+  if (!PAYER_ROLES.includes(user.role)) return res.status(400).json({ message: 'This account cannot submit a dues payment. Please contact EMRAN support.' });
+
+  // Same rule the two old pages used: a new member (prospectiveMember) pays the current year,
+  // an existing member pays NEXT year's dues. The server decides — the browser cannot choose.
+  const year = user.role === 'member';
+
+  let uploaded = null;
+  if (receipt) {
+    try {
+      uploaded = await uploadReceipt(receipt.buffer);
+    } catch (err) {
+      console.error('Receipt upload to Cloudinary failed:', err?.message || err);
+      return res.status(502).json({ message: 'Your receipt could not be uploaded right now. Please try again, or use the 6-digit code instead.' });
+    }
+  }
+
+  // updateOne: skips whole-document validation / the password-hash hook, so an old record can never block a payment.
+  const $set = {};
+  if (token) $set.paymentToken = token;
+  if (uploaded) $set.paymentReceipt = { url: uploaded.secure_url, kind: receipt.kind, publicId: uploaded.public_id, uploadedAt: new Date() };
+  await User.updateOne({ _id: user._id }, { $set });
+
+  // One pending request per member: a new submission replaces the old row (and keeps whatever the new one lacks,
+  // e.g. an earlier code when this time only a receipt was sent).
+  const superAdmin = await Admin.findById(SUPER_ADMIN_ID);
+  let entry = { paymentToken: token, receiptUrl: uploaded?.secure_url || '', receiptKind: uploaded ? receipt.kind : '', receiptPublicId: uploaded?.public_id || '' };
+  if (superAdmin) {
+    const previous = superAdmin.paymentApprovals.find(a => String(a.userId) === String(user._id));
+    if (previous) {
+      entry = {
+        paymentToken: token || previous.paymentToken || '',
+        receiptUrl: entry.receiptUrl || previous.receiptUrl || '',
+        receiptKind: entry.receiptUrl ? entry.receiptKind : (previous.receiptKind || ''),
+        receiptPublicId: entry.receiptUrl ? entry.receiptPublicId : (previous.receiptPublicId || ''),
+      };
+    }
+    superAdmin.paymentApprovals = superAdmin.paymentApprovals.filter(a => String(a.userId) !== String(user._id));
+    superAdmin.paymentApprovals.push({
+      userId: user._id, fullname: user.fullname, email: user.email || 'N/A', phone: user.phone || 'N/A',
+      ...entry, year, requestedAt: new Date(),
+    });
+    await superAdmin.save();
+  } else {
+    console.error('submitDuesProof: super admin account not found — approval request was NOT queued for', String(user._id));
+  }
+
+  try {
+    const proofLines = [
+      entry.receiptUrl ? `<li><strong>Receipt (${entry.receiptKind === 'pdf' ? 'PDF' : 'image'}):</strong> <a href="${escapeHtml(entry.receiptUrl)}">Open receipt</a></li>` : '',
+      entry.paymentToken ? `<li><strong>Payment Token:</strong> ${escapeHtml(entry.paymentToken)}</li>` : '',
+    ].join('');
+    const { error } = await resend.emails.send({
+      from: 'EMRAN Dues Payment Confirmation <noreply@emran.center>',
+      to: ['emranwebmgt@gmail.com'],
+      cc: NOTIFY_CC,
+      subject: 'Dues Payment Confirmation Request',
+      html: `<h2>Dues Payment Confirmation Request</h2><p>${escapeHtml(user.fullname)} has made payment and is awaiting approval:</p><ul><li><strong>Name:</strong> ${escapeHtml(user.fullname)}</li><li><strong>Email:</strong> ${escapeHtml(user.email)}</li><li><strong>Phone:</strong> ${escapeHtml(user.phone)}</li>${proofLines}<li><strong>User ID:</strong> ${user._id}</li></ul><p>Please review in the admin portal.</p>`,
+    });
+    if (error) console.error('Resend error (submitDuesProof):', error);
+  } catch (err) { console.error('Email error:', err); }
+
+  res.json({ success: true, message: 'Payment proof submitted successfully. Admin will verify shortly.' });
 });
 
 /* ================================================================
@@ -561,10 +680,10 @@ const syncAllProspectsToPending = asyncHandler(async (req, res) => {
 const syncUsersWithPaymentTokenToApprovals = asyncHandler(async (req, res) => {
   const superAdmin = await Admin.findById(SUPER_ADMIN_ID);
   if (!superAdmin) { res.status(500); throw new Error('Super admin account not found'); }
-  const usersWithToken = await User.find({ paymentToken: { $exists: true, $ne: null, $ne: '' } }).select('_id fullname email phone paymentToken createdAt').lean();
+  const usersWithToken = await User.find({ $or: [{ paymentToken: { $nin: [null, ''] } }, { 'paymentReceipt.url': { $nin: [null, ''] } }] }).select('_id fullname email phone paymentToken paymentReceipt createdAt').lean();
   if (usersWithToken.length === 0) return res.json({ success: true, message: 'No users with payment token found', added: 0 });
   const existingIds = new Set(superAdmin.paymentApprovals.map(item => item.userId.toString()));
-  const newEntries = usersWithToken.filter(u => !existingIds.has(u._id.toString())).map(u => ({ userId: u._id, fullname: u.fullname, email: u.email, phone: u.phone, paymentToken: u.paymentToken, requestedAt: new Date() }));
+  const newEntries = usersWithToken.filter(u => !existingIds.has(u._id.toString())).map(u => ({ userId: u._id, fullname: u.fullname, email: u.email, phone: u.phone, paymentToken: u.paymentToken || '', receiptUrl: u.paymentReceipt?.url || '', receiptKind: u.paymentReceipt?.kind || '', receiptPublicId: u.paymentReceipt?.publicId || '', requestedAt: new Date() }));
   if (newEntries.length === 0) return res.json({ success: true, message: 'All users already in paymentApprovals', added: 0 });
   superAdmin.paymentApprovals.push(...newEntries);
   await superAdmin.save();
@@ -688,7 +807,7 @@ const getDateOfBirthCount = async (req, res) => {
 module.exports = {
   createUser, loginUser, googleAuth, updateProfile, changePassword,
   forgotPassword, resetPassword, deleteAccount, uploadImages,
-  getOfficials, getUsers, getUser, paymentConfirmation,
+  getOfficials, getUsers, getUser, paymentConfirmation, searchMembersByName, submitDuesProof,
   sendSupportMessageToEmail,
   sendMoveNotification, sendMoveNotifications,
   getAllProspects, syncAllProspectsToPending,

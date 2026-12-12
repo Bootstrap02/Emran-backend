@@ -60,4 +60,24 @@ const deleteOldImages = async () => {
   }
 };
 
-module.exports = { uploadImage, deleteImage, deleteOldImages };
+// Uploads a receipt (image OR pdf) straight from memory — nothing is written to disk.
+// resource_type 'auto' lets Cloudinary accept PDFs as well as images.
+// Every upload gets its own unique public id, so one member's receipt can never overwrite another's.
+const uploadReceipt = (buffer, { folder = 'emran/dues-receipts' } = {}) =>
+  new Promise((resolve, reject) => {
+    const stream = cloudinary.uploader.upload_stream(
+      { folder, resource_type: 'auto', use_filename: false, unique_filename: true, overwrite: false },
+      (error, result) => {
+        if (error || !result) return reject(error || new Error('Cloudinary returned no result'));
+        resolve({
+          secure_url: result.secure_url,
+          public_id: result.public_id,
+          resource_type: result.resource_type,
+          format: result.format,
+        });
+      }
+    );
+    stream.end(buffer);
+  });
+
+module.exports = { uploadImage, uploadReceipt, deleteImage, deleteOldImages };

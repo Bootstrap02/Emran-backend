@@ -49,11 +49,9 @@ const paymentEmail = (user) => `
     <li><strong>Account Name:</strong> EXXONMOBIL RETIREES ASSOCIATION OF NIGERIA</li>
     <li><strong>Account Number:</strong> 1028320811</li>
   </ul>
-  <h3 style="color:#FFD700;padding:15px 30px;display:inline-block;">
-     Send Your Transfer Receipt as a reply to this email</h3>
-  <h2>AND</h2>
-  <a href="https://emran.center/payment/${user._id}" style="background:#E30613;color:white;padding:15px 30px;text-decoration:none;border-radius:8px;display:inline-block;">
-    Confirm Payment After Transfer
+  <p>After you have made the transfer, click the button below, search for your name, and upload your transfer receipt (a photo/screenshot or a PDF). If you do not have a receipt, you can enter the 6-digit transaction code instead &mdash; either one is enough.</p>
+  <a href="https://emran.center/duespayment" style="background:#E30613;color:white;padding:15px 30px;text-decoration:none;border-radius:8px;display:inline-block;">
+    Upload Receipt / Confirm Payment
   </a>
   <br/><br/>
   <p>Warm regards,<br />
@@ -266,7 +264,7 @@ const removePaymentRequest = async (userId) => {
     superAdmin.paymentApprovals = superAdmin.paymentApprovals.filter(a => a.userId.toString() !== userId.toString());
     await superAdmin.save();
   }
-  await User.updateOne({ _id: userId }, { $set: { paymentToken: '' } });
+  await User.updateOne({ _id: userId }, { $set: { paymentToken: '' }, $unset: { paymentReceipt: '' } });
 };
 
 // The request is stale because the payment was already recorded (usually an admin updated the user manually).
@@ -289,6 +287,7 @@ const approvePayment = asyncHandler(async (req, res) => {
   if (user.role !== 'prospectiveMember') { res.status(400); throw new Error('User is not pending payment approval'); }
   user.role = 'member';
   user.paymentToken = '';
+  user.paymentReceipt = undefined;   // pending receipt handled — clear it with the token
   await user.save();
   const superAdmin = await Admin.findById(SUPER_ADMIN_ID);
   if (superAdmin) { superAdmin.paymentApprovals = superAdmin.paymentApprovals.filter(a => a.userId.toString() !== userId.toString()); await superAdmin.save(); }
@@ -317,6 +316,7 @@ const approvePaymentCurrentYear = asyncHandler(async (req, res) => {
   user.registration = { payment: true, amount: 40000, dueDate: new Date() };
   user.role = 'member';
   user.paymentToken = '';
+  user.paymentReceipt = undefined;   // pending receipt handled — clear it with the token
   user.isVerified = true;
   await user.save();
 
@@ -370,6 +370,7 @@ const approvePaymentNextYear = asyncHandler(async (req, res) => {
   // markModified required for every Map mutation
   user.markModified('dues');
   user.paymentToken = '';
+  user.paymentReceipt = undefined;   // pending receipt handled — clear it with the token
   await user.save();
 
   const superAdmin = await Admin.findById(SUPER_ADMIN_ID);
@@ -755,6 +756,7 @@ const applyMigration = (user) => {
   user.role       = 'member';
   user.isVerified = true;
   user.paymentToken = '';
+  user.paymentReceipt = undefined;   // pending receipt handled — clear it with the token
   user.signupApproved    = true;
   user.signupDisapproved = false;
 };

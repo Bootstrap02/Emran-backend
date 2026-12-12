@@ -71,6 +71,16 @@ const retireeUserSchema = new mongoose.Schema(
       default: '',
     },
 
+    // Pending proof-of-payment receipt (image or PDF stored on Cloudinary).
+    // Cleared when the payment is approved or rejected, same as paymentToken.
+    // NB: the field is called `kind` (not `type`) because `type` is reserved by Mongoose inside a schema.
+    paymentReceipt: {
+      url: { type: String, default: '' },
+      kind: { type: String, enum: ['image', 'pdf', ''], default: '' },
+      publicId: { type: String, default: '' },
+      uploadedAt: { type: Date },
+    },
+
     role: {
       type: String,
       default: 'prospect',
@@ -81,6 +91,13 @@ const retireeUserSchema = new mongoose.Schema(
 
     dateOfBirth: {
       type: Date,
+    },
+
+    // Milestone-birthday alerts already emailed to the EXCOs, as "birthdayYear|age" (e.g. "2027|70").
+    // Lets the daily job alert for "4 days or fewer" without ever sending the same alert twice.
+    milestoneAlertsSent: {
+      type: [String],
+      default: [],
     },
 
     dateOfRetirement: {
