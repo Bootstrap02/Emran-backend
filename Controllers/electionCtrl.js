@@ -1,4 +1,5 @@
 // Controllers/fortuneElectionCtrl.js
+const mongoose     = require('mongoose');
 const asyncHandler = require('express-async-handler');
 const Election     = require('../Models/electionModel');
 const User         = require('../Models/fortuneUsersModel');
@@ -62,14 +63,14 @@ const createElection = asyncHandler(async (req, res) => {
 
 // GET /mobilcreateelection/all
 const getAllElections = asyncHandler(async (req, res) => {
-  let elections = await Election.find().sort({ createdAt: -1 });
+  let elections = await Election.find().select('-votes').sort({ createdAt: -1 });
   elections = await Promise.all(elections.map(autoStartIfDue));
   res.json({ success: true, elections });
 });
 
 // GET /mobilcreateelection/:id
 const getElection = asyncHandler(async (req, res) => {
-  let election = await Election.findById(req.params.id);
+  let election = await Election.findById(req.params.id).select('-votes');
   if (!election) { res.status(404); throw new Error('Election not found'); }
   election = await autoStartIfDue(election);
   res.json({ success: true, election });
@@ -205,6 +206,7 @@ const nullifyElection = asyncHandler(async (req, res) => {
     pos.candidates.forEach(c => { c.voteCount = 0; });
   });
   election.voters = [];
+  election.votes = [];
   election.winner = '';
   election.status = 'upcoming';
   election.endDate = null;
@@ -269,9 +271,9 @@ const addCandidate = asyncHandler(async (req, res) => {
 
 // GET /mobilcreateelection/active
 const getActiveElection = asyncHandler(async (req, res) => {
-  let election = await Election.findOne({ status: 'active' }).sort({ startDate: -1 });
-  if (!election) election = await Election.findOne({ status: 'upcoming' }).sort({ startDate: 1 });
-  if (!election) election = await Election.findOne({ status: { $in: ['ended', 'results_declared'] } }).sort({ updatedAt: -1 });
+  let election = await Election.findOne({ status: 'active' }).select('-votes').sort({ startDate: -1 });
+  if (!election) election = await Election.findOne({ status: 'upcoming' }).select('-votes').sort({ startDate: 1 });
+  if (!election) election = await Election.findOne({ status: { $in: ['ended', 'results_declared'] } }).select('-votes').sort({ updatedAt: -1 });
 
   if (!election) return res.json({ success: true, election: null, message: 'No elections at this time' });
 
@@ -283,12 +285,21 @@ const getActiveElection = asyncHandler(async (req, res) => {
 });
 
 // POST /mobilcreateelection/:id/vote
+// A member votes ONCE PER POSITION. Voting for one position closes only that position for them;
+// the other positions of the same election stay open until they have voted there too.
+const ID_RE = /^[a-f\d]{24}$/i;
+const sameId = (a, b) => String(a) === String(b);
+
 const castVote = asyncHandler(async (req, res) => {
   const { userId, positionId, candidateId } = req.body;
 
   if (!userId || !positionId || !candidateId) {
     res.status(400);
     throw new Error('userId, positionId, and candidateId are required');
+  }
+  if (![userId, positionId, candidateId].every(v => ID_RE.test(String(v)))) {
+    res.status(400);
+    throw new Error('Invalid vote details');
   }
 
   const election = await Election.findById(req.params.id);
@@ -298,24 +309,58 @@ const castVote = asyncHandler(async (req, res) => {
     throw new Error('This election is not currently active');
   }
 
-  const alreadyVoted = election.voters.some(v => v.toString() === userId.toString());
-  if (alreadyVoted) {
-    return res.status(400).json({ success: false, message: 'You have already voted in this election', alreadyVoted: true });
+  const myVotes = (election.votes || []).filter(v => sameId(v.userId, userId));
+  const inVoters = election.voters.some(v => sameId(v, userId));
+
+  // Votes cast BEFORE per-position tracking existed: we only know "this member voted once", not where.
+  // Keep them locked out of this election (no double voting). To let them vote on the remaining
+  // positions, an admin can use "Nullify" on that election to reset it.
+  if (inVoters && myVotes.length === 0) {
+    return res.status(400).json({ success: false, message: 'You have already voted in this election', alreadyVoted: true, legacyLock: true });
   }
 
   const position = election.positions.id(positionId);
   if (!position) { res.status(404); throw new Error('Position not found'); }
-
   const candidate = position.candidates.id(candidateId);
   if (!candidate) { res.status(404); throw new Error('Candidate not found'); }
 
-  candidate.voteCount += 1;
-  election.voters.push(userId);
+  if (myVotes.some(v => sameId(v.positionId, positionId))) {
+    return res.status(400).json({ success: false, message: `You have already voted for ${position.title}`, alreadyVoted: true, positionId: String(positionId) });
+  }
 
-  await election.save();
+  // Atomic: the database itself refuses a second vote by this member for this position, so a double-click or
+  // two quick requests can never count twice.
+  const uid = new mongoose.Types.ObjectId(String(userId));
+  const pid = new mongoose.Types.ObjectId(String(positionId));
+  const cid = new mongoose.Types.ObjectId(String(candidateId));
+  const result = await Election.updateOne(
+    {
+      _id: election._id,
+      status: 'active',
+      positions: { $elemMatch: { _id: pid, candidates: { $elemMatch: { _id: cid } } } },
+      votes: { $not: { $elemMatch: { userId: uid, positionId: pid } } },
+    },
+    {
+      $inc:      { 'positions.$[p].candidates.$[c].voteCount': 1 },
+      $push:     { votes: { userId: uid, positionId: pid } },
+      $addToSet: { voters: uid },
+    },
+    { arrayFilters: [{ 'p._id': pid }, { 'c._id': cid }] }
+  );
+
+  if (!result || result.modifiedCount !== 1) {
+    // Someone else's request won the race (e.g. double-click) or the election closed a moment ago.
+    const fresh = await Election.findById(election._id).select('status votes');
+    if (fresh && fresh.status === 'active' && (fresh.votes || []).some(v => sameId(v.userId, userId) && sameId(v.positionId, positionId))) {
+      return res.status(400).json({ success: false, message: `You have already voted for ${position.title}`, alreadyVoted: true, positionId: String(positionId) });
+    }
+    res.status(409);
+    throw new Error('Your vote could not be recorded. Please try again.');
+  }
+
   // Note: voting is a member action, not an admin one, so it's intentionally
   // NOT written to AdminActivityLog (that log is admin-actions-only).
-  res.json({ success: true, message: `Vote cast for ${candidate.fullName}`, voteCount: candidate.voteCount });
+  res.json({ success: true, message: `Vote cast for ${candidate.fullName}`, voteCount: (candidate.voteCount || 0) + 1, positionId: String(positionId) });
 });
 
 // GET /mobilcreateelection/:id/results
@@ -337,11 +382,20 @@ const getResults = asyncHandler(async (req, res) => {
 });
 
 // GET /mobilcreateelection/:id/has-voted/:userId
+// `hasVoted`       = voted in at least one position (same meaning as before)
+// `votedPositions` = ids of the positions this member has voted in (those close for them; the rest stay open)
 const checkHasVoted = asyncHandler(async (req, res) => {
   const election = await Election.findById(req.params.id);
   if (!election) { res.status(404); throw new Error('Election not found'); }
-  const hasVoted = election.voters.some(v => v.toString() === req.params.userId);
-  res.json({ success: true, hasVoted });
+  const userId = req.params.userId;
+  const hasVoted = election.voters.some(v => sameId(v, userId));
+  const myVotes = (election.votes || []).filter(v => sameId(v.userId, userId));
+  const legacyLock = hasVoted && myVotes.length === 0;   // voted before per-position tracking: locked out of every position
+  const positionIds = election.positions.map(p => String(p._id));
+  const votedPositions = legacyLock
+    ? positionIds
+    : [...new Set(myVotes.map(v => String(v.positionId)))].filter(id => positionIds.includes(id));
+  res.json({ success: true, hasVoted, votedPositions, legacyLock });
 });
 
 module.exports = {

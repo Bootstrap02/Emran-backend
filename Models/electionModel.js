@@ -28,6 +28,14 @@ const electionSchema = new mongoose.Schema({
   positions:   [positionSchema],
   // Array of user IDs who have already voted — prevents double-voting
   voters:      [{ type: mongoose.Schema.Types.ObjectId, ref: 'RetireeUser' }],
+  // One entry per (member, position) vote — a member may vote ONCE PER POSITION, and each position
+  // closes for them independently. Kept at election level (not inside `positions`) so editing the
+  // positions never wipes who has already voted. Never sent to members (see select('-votes') in the controller).
+  votes:       [{
+    _id:        false,
+    userId:     { type: mongoose.Schema.Types.ObjectId, ref: 'RetireeUser', required: true },
+    positionId: { type: mongoose.Schema.Types.ObjectId, required: true },
+  }],
   winner:      { type: String, default: '' },
   createdBy:   { type: mongoose.Schema.Types.ObjectId, ref: 'Admin' },
 }, { timestamps: true });
