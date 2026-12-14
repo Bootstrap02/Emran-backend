@@ -328,28 +328,38 @@ const castVote = asyncHandler(async (req, res) => {
     return res.status(400).json({ success: false, message: `You have already voted for ${position.title}`, alreadyVoted: true, positionId: String(positionId) });
   }
 
-  // Atomic: the database itself refuses a second vote by this member for this position, so a double-click or
-  // two quick requests can never count twice.
+  // ONE atomic MongoDB command that does all three things together or none of them:
+  //   1) adds +1 to the chosen candidate's tally,
+  //   2) records "this member voted in this position",
+  //   3) adds the member to the election's voters list.
+  // The filter ALSO re-checks the position and candidate ids at the exact array indexes we are about to increment, and
+  // refuses if this member already has a vote recorded for this position. So:
+  //   - a double-click / two quick requests can never count twice, and
+  //   - the vote can never be "recorded but not counted": if anything does not line up, NOTHING is written and the
+  //     member gets an error (never a silent half-vote).
+  const pi = election.positions.findIndex(p => sameId(p._id, positionId));
+  const ci = position.candidates.findIndex(c => sameId(c._id, candidateId));
   const uid = new mongoose.Types.ObjectId(String(userId));
   const pid = new mongoose.Types.ObjectId(String(positionId));
   const cid = new mongoose.Types.ObjectId(String(candidateId));
+  const tallyPath = `positions.${pi}.candidates.${ci}.voteCount`;
   const result = await Election.updateOne(
     {
       _id: election._id,
       status: 'active',
-      positions: { $elemMatch: { _id: pid, candidates: { $elemMatch: { _id: cid } } } },
+      [`positions.${pi}._id`]: pid,
+      [`positions.${pi}.candidates.${ci}._id`]: cid,
       votes: { $not: { $elemMatch: { userId: uid, positionId: pid } } },
     },
     {
-      $inc:      { 'positions.$[p].candidates.$[c].voteCount': 1 },
-      $push:     { votes: { userId: uid, positionId: pid } },
+      $inc:      { [tallyPath]: 1 },
+      $push:     { votes: { userId: uid, positionId: pid, candidateId: cid } },
       $addToSet: { voters: uid },
-    },
-    { arrayFilters: [{ 'p._id': pid }, { 'c._id': cid }] }
+    }
   );
 
   if (!result || result.modifiedCount !== 1) {
-    // Someone else's request won the race (e.g. double-click) or the election closed a moment ago.
+    // Someone else's request won the race (e.g. double-click), the election closed a moment ago, or an admin edited the positions.
     const fresh = await Election.findById(election._id).select('status votes');
     if (fresh && fresh.status === 'active' && (fresh.votes || []).some(v => sameId(v.userId, userId) && sameId(v.positionId, positionId))) {
       return res.status(400).json({ success: false, message: `You have already voted for ${position.title}`, alreadyVoted: true, positionId: String(positionId) });
@@ -365,7 +375,7 @@ const castVote = asyncHandler(async (req, res) => {
 
 // GET /mobilcreateelection/:id/results
 const getResults = asyncHandler(async (req, res) => {
-  const election = await Election.findById(req.params.id);
+  const election = await Election.findById(req.params.id).select('-votes');   // never expose who voted in which position
   if (!election) { res.status(404); throw new Error('Election not found'); }
   if (election.status !== 'results_declared') {
     return res.status(400).json({ success: false, message: 'Results have not been declared yet' });

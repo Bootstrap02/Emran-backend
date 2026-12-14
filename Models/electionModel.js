@@ -35,6 +35,7 @@ const electionSchema = new mongoose.Schema({
     _id:        false,
     userId:     { type: mongoose.Schema.Types.ObjectId, ref: 'RetireeUser', required: true },
     positionId: { type: mongoose.Schema.Types.ObjectId, required: true },
+    candidateId:{ type: mongoose.Schema.Types.ObjectId },   // who it was for — an audit trail so tallies can always be re-checked
   }],
   winner:      { type: String, default: '' },
   createdBy:   { type: mongoose.Schema.Types.ObjectId, ref: 'Admin' },
