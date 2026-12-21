@@ -14,6 +14,7 @@ const { generateMilestoneCertificate } = require('../Utils/milestoneCertificate'
 let findOfficer = async () => null;   // used only to sign the welcome email with the current President's name
 try { ({ findOfficer } = require('../Utils/officers')); } catch (e) { /* Utils/officers.js not present — the template's default name is used */ }
 
+const { isHashed, checkPassword, hashPassword } = require('../Utils/adminPassword');
 const resend = new Resend(process.env.EMRAN_RESEND_API_KEY);
 const SUPER_ADMIN_ID = '6a3a408087e7a7380d79d4db';
 const generateAdminToken = (id) => jwt.sign({ id, role: 'admin' }, process.env.JWT_SECRET, { expiresIn: '3h' });
@@ -98,7 +99,7 @@ const createAdmin = asyncHandler(async (req, res) => {
   if (!fullname || !email || !password) { res.status(400); throw new Error('All fields are required'); }
   const exists = await Admin.findOne({ email });
   if (exists) { res.status(400); throw new Error('Admin already exists'); }
-  const admin = await Admin.create({ fullname, email, password });
+  const admin = await Admin.create({ fullname, email, password: await hashPassword(password) });
   // Log admin creation (best-effort)
   res.status(201).json({ success: true, message: 'Admin created successfully', admin: { id: admin._id, fullname: admin.fullname, email: admin.email } });
 });
@@ -107,9 +108,13 @@ const loginAdmin = asyncHandler(async (req, res) => {
   const { email, password } = req.body;
   if (!email || !password) { res.status(400); throw new Error('Email and password are required'); }
   const admin = await Admin.findOne({ email });
-  if (!admin || admin.password !== password) { res.status(401); throw new Error('Invalid email or password'); }
+  if (!admin || !(await checkPassword(password, admin.password))) { res.status(401); throw new Error('Invalid email or password'); }
+  // Old accounts still hold a plain-text password: replace it with a hash now that we know it is right.
+  if (!isHashed(admin.password)) {
+    await Admin.updateOne({ _id: admin._id }, { password: await hashPassword(password) });
+  }
   admin.lastLogin = new Date();
-  await admin.save();
+  await Admin.updateOne({ _id: admin._id }, { lastLogin: admin.lastLogin });
   const token = generateAdminToken(admin._id);
   // Log admin login
   logAdminActivityEntry({ req, title: 'loginAdmin', details: `Admin ${admin.email} logged in`, targetUser: admin._id, targetUserName: admin.fullname }).catch(() => {});
@@ -251,6 +256,49 @@ const sendWelcomeEmail = asyncHandler(async (req, res) => {
   // Log welcome email send
   logAdminActivityEntry({ req, title: 'sendWelcomeEmail', details: `Sent welcome email to user ${id}`, targetUser: id, targetUserName: user.fullname }).catch(() => {});
   res.json({ success: true, message: `Welcome email sent to ${user.email}` });
+});
+
+// Button "Send Payment Confirmation": emails the member the payments we have on record for them
+const sendPaymentConfirmation = asyncHandler(async (req, res) => {
+  const { id } = req.body;
+  const user = await User.findById(id);
+  if (!user) { res.status(404); throw new Error('User not found'); }
+  if (!user.email) { res.status(400); throw new Error('This member has no email address on file'); }
+
+  const naira = (n) => (n > 0 ? `\u20a6${Number(n).toLocaleString('en-NG')}` : '-');
+  const rows = [];
+  if (user.registration?.payment) rows.push(['Registration fee', user.registration.amount]);
+  [...(user.dues || new Map())].sort(([a], [b]) => a.localeCompare(b))
+    .forEach(([year, d]) => { if (d?.payment) rows.push([`${year} annual dues`, d.amount]); });
+  if (!rows.length) { res.status(400); throw new Error('No payment is recorded for this member yet'); }
+
+  let presidentName;
+  try { presidentName = (await findOfficer('president'))?.fullname; } catch (e) { presidentName = undefined; }
+
+  try {
+    const result = await resend.emails.send({
+      from: 'EMRAN Admin <noreply@emran.center>',
+      to: [user.email],
+      cc: ['emranannuitants@gmail.com'],
+      subject: 'EMRAN Payment Confirmation',
+      html: `<h2>Payment Confirmation</h2>
+        <p>Dear ${user.fullname},</p>
+        <p>This confirms the following payments on your EMRAN record:</p>
+        <table cellpadding="8" border="1" style="border-collapse:collapse;">
+          ${rows.map(([label, amount]) => `<tr><td>${label}</td><td>${naira(amount)}</td></tr>`).join('')}
+        </table>
+        <p>Thank you.</p>
+        <p>Warm regards,<br /><strong>${presidentName || president}</strong><br />President, EMRAN</p>`,
+    });
+    if (result?.error) throw new Error(result.error.message || 'Email provider rejected the message');
+  } catch (err) {
+    console.error('Payment confirmation email error:', err.message || err);
+    res.status(502);
+    throw new Error('The payment confirmation email could not be sent. Please try again.');
+  }
+
+  logAdminActivityEntry({ req, title: 'sendPaymentConfirmation', details: `Sent payment confirmation to user ${id}`, targetUser: id, targetUserName: user.fullname }).catch(() => {});
+  res.json({ success: true, message: `Payment confirmation email sent to ${user.email}` });
 });
 
 /* ================================================================
@@ -1595,7 +1643,7 @@ const clearUnderageDob = asyncHandler(async (req, res) => {
 module.exports = {
   clearUnderageDob,
   createAdmin, loginAdmin, getAllAdmins, updateAdmin, deleteAdmin, getAdmin,
-  approveSignup, disapproveSignup, resendPaymentEmail, resendWelcomeEmail, sendWelcomeEmail,
+  approveSignup, disapproveSignup, resendPaymentEmail, resendWelcomeEmail, sendWelcomeEmail, sendPaymentConfirmation,
   approvePayment, approvePaymentCurrentYear, approvePaymentNextYear, disapprovePayment,
   deleteDuesYear, listBirthdays, dataQuery,
   sendSupportMessageToUser, getUsersDob, 

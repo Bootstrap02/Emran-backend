@@ -4,6 +4,7 @@ const express = require('express');
 const router = express.Router();
 
 const { checkMilestoneUpcoming } = require('../Utils/milestoneBirthdayReminder');
+const { requireSuperAdmin } = require('../Middlewares/requireSuperAdmin');
 const { requireFinanceAdmin } = require('../Utils/financeAdmins');
 const {
   createAdmin,
@@ -27,6 +28,7 @@ const {
   resendPaymentEmail,
   resendWelcomeEmail,
   sendWelcomeEmail,
+  sendPaymentConfirmation,
   deleteDuesYear,
   clearSuperAdminQueues,
   bulkMigrateSingleMember,
@@ -40,16 +42,23 @@ const {
 const { importEmranMembers, debugImportEmranMembers, deleteAllUsers } = require('../Controllers/fortuneImportEmranMembers');
 
 // Routes (controller-handlers)
-router.post('/create', createAdmin);
+router.post('/create', requireSuperAdmin, createAdmin);
 router.post('/login', loginAdmin);
 router.post('/resendpaymentemail', resendPaymentEmail);
 router.post('/resendwelcomeemail', resendWelcomeEmail);
 router.post('/sendwelcomeemail', sendWelcomeEmail);
+router.post('/sendpaymentconfirmation', sendPaymentConfirmation);
+
+// Forgot / reset password (public, rate limited)
+const { rateLimit } = require('../Utils/rateLimit');
+const { forgotPassword, resetPassword } = require('../Controllers/adminPasswordCtrl');
+router.post('/forgot-password', rateLimit({ name: 'admin-forgot', windowMs: 15 * 60 * 1000, max: 5 }), forgotPassword);
+router.post('/reset-password', rateLimit({ name: 'admin-reset', windowMs: 15 * 60 * 1000, max: 10 }), resetPassword);
 router.get('/all', getAllAdmins);
 router.get('/dob', getUsersDob);
 router.get('/admin', getAdmin);
-router.put('/update/:id', updateAdmin);
-router.delete('/delete/:id', deleteAdmin);
+router.put('/update/:id', requireSuperAdmin, updateAdmin);
+router.delete('/delete/:id', requireSuperAdmin, deleteAdmin);
 router.put('/approve', approveSignup);
 router.put('/disapprove', disapproveSignup);
 router.put('/approvepayment', requireFinanceAdmin, approvePaymentCurrentYear);   // Super Admin / Treasurer / President only

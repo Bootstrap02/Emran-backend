@@ -42,8 +42,8 @@ const adminSchema = new mongoose.Schema({
   },
 
   // Password reset (optional)
-  passwordResetToken: String,
-  passwordResetExpires: Date,
+  passwordResetToken: { type: String, select: false },
+  passwordResetExpires: { type: Date, select: false },
 }, { timestamps: true });
 
 // // Hash password before saving
