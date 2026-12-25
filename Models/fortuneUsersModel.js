@@ -81,6 +81,9 @@ const retireeUserSchema = new mongoose.Schema(
       uploadedAt: { type: Date },
     },
 
+    // Amount (in naira) the member said they paid, sent with their pending dues proof. Cleared on approve/reject.
+    paymentAmount: { type: Number },
+
     role: {
       type: String,
       default: 'prospect',

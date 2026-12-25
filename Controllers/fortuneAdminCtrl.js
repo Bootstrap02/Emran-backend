@@ -258,30 +258,32 @@ const sendWelcomeEmail = asyncHandler(async (req, res) => {
   res.json({ success: true, message: `Welcome email sent to ${user.email}` });
 });
 
-// Button "Send Payment Confirmation": emails the member the payments we have on record for them
-const sendPaymentConfirmation = asyncHandler(async (req, res) => {
-  const { id } = req.body;
-  const user = await User.findById(id);
-  if (!user) { res.status(404); throw new Error('User not found'); }
-  if (!user.email) { res.status(400); throw new Error('This member has no email address on file'); }
-
-  const naira = (n) => (n > 0 ? `\u20a6${Number(n).toLocaleString('en-NG')}` : '-');
+// ── Payment Confirmation email ───────────────────────────────────────────────
+// The message the admin's "Send Payment Confirmation" button sends: a table of every payment on the member's record
+// (registration fee + each paid dues year, with the amounts recorded). It is ALSO what a member receives when an
+// admin approves their next-year (e.g. 2027) dues payment, so both use this one function.
+const paymentConfirmationRows = (user) => {
   const rows = [];
   if (user.registration?.payment) rows.push(['Registration fee', user.registration.amount]);
   [...(user.dues || new Map())].sort(([a], [b]) => a.localeCompare(b))
     .forEach(([year, d]) => { if (d?.payment) rows.push([`${year} annual dues`, d.amount]); });
-  if (!rows.length) { res.status(400); throw new Error('No payment is recorded for this member yet'); }
+  return rows;
+};
+
+// Sends the email; THROWS if the email provider rejects it. Callers decide how to report that.
+const sendPaymentConfirmationEmail = async (user) => {
+  const naira = (n) => (n > 0 ? `\u20a6${Number(n).toLocaleString('en-NG')}` : '-');
+  const rows = paymentConfirmationRows(user);
 
   let presidentName;
   try { presidentName = (await findOfficer('president'))?.fullname; } catch (e) { presidentName = undefined; }
 
-  try {
-    const result = await resend.emails.send({
-      from: 'EMRAN Admin <noreply@emran.center>',
-      to: [user.email],
-      cc: ['emranannuitants@gmail.com'],
-      subject: 'EMRAN Payment Confirmation',
-      html: `<h2>Payment Confirmation</h2>
+  const result = await resend.emails.send({
+    from: 'EMRAN Admin <noreply@emran.center>',
+    to: [user.email],
+    cc: ['emranannuitants@gmail.com'],
+    subject: 'EMRAN Payment Confirmation',
+    html: `<h2>Payment Confirmation</h2>
         <p>Dear ${user.fullname},</p>
         <p>This confirms the following payments on your EMRAN record:</p>
         <table cellpadding="8" border="1" style="border-collapse:collapse;">
@@ -289,8 +291,20 @@ const sendPaymentConfirmation = asyncHandler(async (req, res) => {
         </table>
         <p>Thank you.</p>
         <p>Warm regards,<br /><strong>${presidentName || president}</strong><br />President, EMRAN</p>`,
-    });
-    if (result?.error) throw new Error(result.error.message || 'Email provider rejected the message');
+  });
+  if (result?.error) throw new Error(result.error.message || 'Email provider rejected the message');
+};
+
+// Button "Send Payment Confirmation": emails the member the payments we have on record for them
+const sendPaymentConfirmation = asyncHandler(async (req, res) => {
+  const { id } = req.body;
+  const user = await User.findById(id);
+  if (!user) { res.status(404); throw new Error('User not found'); }
+  if (!user.email) { res.status(400); throw new Error('This member has no email address on file'); }
+  if (!paymentConfirmationRows(user).length) { res.status(400); throw new Error('No payment is recorded for this member yet'); }
+
+  try {
+    await sendPaymentConfirmationEmail(user);
   } catch (err) {
     console.error('Payment confirmation email error:', err.message || err);
     res.status(502);
@@ -312,7 +326,7 @@ const removePaymentRequest = async (userId) => {
     superAdmin.paymentApprovals = superAdmin.paymentApprovals.filter(a => a.userId.toString() !== userId.toString());
     await superAdmin.save();
   }
-  await User.updateOne({ _id: userId }, { $set: { paymentToken: '' }, $unset: { paymentReceipt: '' } });
+  await User.updateOne({ _id: userId }, { $set: { paymentToken: '' }, $unset: { paymentReceipt: '', paymentAmount: '' } });
 };
 
 // The request is stale because the payment was already recorded (usually an admin updated the user manually).
@@ -336,6 +350,7 @@ const approvePayment = asyncHandler(async (req, res) => {
   user.role = 'member';
   user.paymentToken = '';
   user.paymentReceipt = undefined;   // pending receipt handled — clear it with the token
+  user.paymentAmount = undefined;    // ...and the pending amount
   await user.save();
   const superAdmin = await Admin.findById(SUPER_ADMIN_ID);
   if (superAdmin) { superAdmin.paymentApprovals = superAdmin.paymentApprovals.filter(a => a.userId.toString() !== userId.toString()); await superAdmin.save(); }
@@ -365,6 +380,7 @@ const approvePaymentCurrentYear = asyncHandler(async (req, res) => {
   user.role = 'member';
   user.paymentToken = '';
   user.paymentReceipt = undefined;   // pending receipt handled — clear it with the token
+  user.paymentAmount = undefined;    // ...and the pending amount
   user.isVerified = true;
   await user.save();
 
@@ -393,13 +409,20 @@ const approvePaymentNextYear = asyncHandler(async (req, res) => {
     throw new Error('User is not a member'); 
   }
 
+  // The amount the member said they paid (entered on the Dues Payment page). Requests made before that field existed
+  // have no amount, so they keep the old default of 40,000.
+  const superAdmin = await Admin.findById(SUPER_ADMIN_ID);
+  const pending = superAdmin?.paymentApprovals?.find(a => a.userId.toString() === userId.toString());
+  const paid = Number(pending?.amount ?? user.paymentAmount);
+  const paidAmount = Number.isFinite(paid) && paid > 0 ? paid : 40000;
+
   // Check if dues exists for next year
   if (user.dues.has(nextYear)) {
     
     // Dues exists but payment is false - update it
     const existingDues = user.dues.get(nextYear);
     existingDues.payment = true;
-    existingDues.amount = 40000;
+    existingDues.amount = paidAmount;
     existingDues.updatedAt = new Date();   // stamp the payment date explicitly (the member's Dues page shows this date)
     // Keep existing dueDate or set a new one
     if (!existingDues.dueDate) {
@@ -410,7 +433,7 @@ const approvePaymentNextYear = asyncHandler(async (req, res) => {
     // Dues doesn't exist - create new entry
     user.dues.set(nextYear, { 
       payment: true, 
-      amount: 40000, 
+      amount: paidAmount, 
       dueDate: new Date(new Date().getFullYear() + 2, 0, 31), updatedAt: new Date() 
     });
   }
@@ -419,28 +442,24 @@ const approvePaymentNextYear = asyncHandler(async (req, res) => {
   user.markModified('dues');
   user.paymentToken = '';
   user.paymentReceipt = undefined;   // pending receipt handled — clear it with the token
+  user.paymentAmount = undefined;    // ...and the pending amount
   await user.save();
 
-  const superAdmin = await Admin.findById(SUPER_ADMIN_ID);
   if (superAdmin) { 
     superAdmin.paymentApprovals = superAdmin.paymentApprovals.filter(a => a.userId.toString() !== userId.toString()); 
     await superAdmin.save(); 
   }
   
+  // Next-year dues (e.g. 2027): send the PAYMENT CONFIRMATION message (the same one as the "Send Payment Confirmation"
+  // button) with the amounts on record. The normal approval/welcome email is still used for a new member's first payment.
   try { 
-    await resend.emails.send({ 
-      from: 'EMRAN Admin <noreply@emran.center>', 
-      to: [user.email], 
-      cc: ['emranannuitants@gmail.com'],  
-      subject: 'EMRAN Payment Approved', 
-      html: approvedEmail(user) 
-    });
+    await sendPaymentConfirmationEmail(user);
   } catch (err) { 
-    console.error('Email error:', err); 
+    console.error('Email error (payment confirmation):', err.message || err); 
   }
   
   // Log payment approval for next year
-  logAdminActivityEntry({ req, title: 'approvePaymentNextYear', details: `Approved payment for ${nextYear} for user ${userId}`, targetUser: userId, targetUserName: user.fullname }).catch(() => {});
+  logAdminActivityEntry({ req, title: 'approvePaymentNextYear', details: `Approved payment for ${nextYear} for user ${userId} (amount recorded: ${paidAmount})`, targetUser: userId, targetUserName: user.fullname }).catch(() => {});
   res.json({ success: true, message: `Payment approved for ${nextYear}` });
 });
 const disapprovePayment = asyncHandler(async (req, res) => {
@@ -805,6 +824,7 @@ const applyMigration = (user) => {
   user.isVerified = true;
   user.paymentToken = '';
   user.paymentReceipt = undefined;   // pending receipt handled — clear it with the token
+  user.paymentAmount = undefined;    // ...and the pending amount
   user.signupApproved    = true;
   user.signupDisapproved = false;
 };

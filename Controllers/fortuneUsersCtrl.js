@@ -80,6 +80,16 @@ const PAYER_ROLES = ['member', 'prospectiveMember'];
 const OBJECT_ID_RE = /^[a-f\d]{24}$/i;
 const TOKEN_RE = /^\d{6}$/;
 const MAX_SEARCH_RESULTS = 30;
+const MAX_PAID_AMOUNT = 100000000;   // ₦100 million — a sanity limit against typing mistakes
+
+// "40,000" / "₦40000" / "40000.50" -> 40000 / 40000 / 40000.5 ; anything else (empty, text, zero, negative, huge) -> null
+const parseAmount = (raw) => {
+  const cleaned = String(raw ?? '').replace(/[,\s₦]/g, '');
+  if (!/^\d+(\.\d{1,2})?$/.test(cleaned)) return null;
+  const n = Number(cleaned);
+  return n > 0 && n <= MAX_PAID_AMOUNT ? n : null;
+};
+const formatNaira = (n) => `\u20a6${Number(n).toLocaleString('en-NG')}`;
 
 const escapeRegex = (str) => String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const escapeHtml = (str) => String(str ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -114,6 +124,9 @@ const submitDuesProof = asyncHandler(async (req, res) => {
   if (!OBJECT_ID_RE.test(userId)) return res.status(400).json({ message: 'Please search for your name and select yourself from the list.' });
   if (!receipt && !token) return res.status(400).json({ message: 'Please upload your payment receipt (image or PDF) OR enter the 6-digit code. Either one is enough.' });
   if (token && !TOKEN_RE.test(token)) return res.status(400).json({ message: 'The code must be exactly 6 digits.' });
+  // The amount paid is REQUIRED — it is checked against the receipt when the admin approves.
+  const amount = parseAmount(req.body?.amount);
+  if (amount === null) return res.status(400).json({ message: 'Please enter the amount you paid (numbers only, for example 40000). It must match your receipt.' });
 
   const user = await User.findById(userId);
   if (!user) return res.status(404).json({ message: 'We could not find that member. Please search for your name again.' });
@@ -134,7 +147,7 @@ const submitDuesProof = asyncHandler(async (req, res) => {
   }
 
   // updateOne: skips whole-document validation / the password-hash hook, so an old record can never block a payment.
-  const $set = {};
+  const $set = { paymentAmount: amount };
   if (token) $set.paymentToken = token;
   if (uploaded) $set.paymentReceipt = { url: uploaded.secure_url, kind: receipt.kind, publicId: uploaded.public_id, uploadedAt: new Date() };
   await User.updateOne({ _id: user._id }, { $set });
@@ -142,11 +155,12 @@ const submitDuesProof = asyncHandler(async (req, res) => {
   // One pending request per member: a new submission replaces the old row (and keeps whatever the new one lacks,
   // e.g. an earlier code when this time only a receipt was sent).
   const superAdmin = await Admin.findById(SUPER_ADMIN_ID);
-  let entry = { paymentToken: token, receiptUrl: uploaded?.secure_url || '', receiptKind: uploaded ? receipt.kind : '', receiptPublicId: uploaded?.public_id || '' };
+  let entry = { amount, paymentToken: token, receiptUrl: uploaded?.secure_url || '', receiptKind: uploaded ? receipt.kind : '', receiptPublicId: uploaded?.public_id || '' };
   if (superAdmin) {
     const previous = superAdmin.paymentApprovals.find(a => String(a.userId) === String(user._id));
     if (previous) {
       entry = {
+        amount,
         paymentToken: token || previous.paymentToken || '',
         receiptUrl: entry.receiptUrl || previous.receiptUrl || '',
         receiptKind: entry.receiptUrl ? entry.receiptKind : (previous.receiptKind || ''),
@@ -165,6 +179,7 @@ const submitDuesProof = asyncHandler(async (req, res) => {
 
   try {
     const proofLines = [
+      `<li><strong>Amount Paid:</strong> ${formatNaira(amount)}</li>`,
       entry.receiptUrl ? `<li><strong>Receipt (${entry.receiptKind === 'pdf' ? 'PDF' : 'image'}):</strong> <a href="${escapeHtml(entry.receiptUrl)}">Open receipt</a></li>` : '',
       entry.paymentToken ? `<li><strong>Payment Token:</strong> ${escapeHtml(entry.paymentToken)}</li>` : '',
     ].join('');
@@ -680,10 +695,10 @@ const syncAllProspectsToPending = asyncHandler(async (req, res) => {
 const syncUsersWithPaymentTokenToApprovals = asyncHandler(async (req, res) => {
   const superAdmin = await Admin.findById(SUPER_ADMIN_ID);
   if (!superAdmin) { res.status(500); throw new Error('Super admin account not found'); }
-  const usersWithToken = await User.find({ $or: [{ paymentToken: { $nin: [null, ''] } }, { 'paymentReceipt.url': { $nin: [null, ''] } }] }).select('_id fullname email phone paymentToken paymentReceipt createdAt').lean();
+  const usersWithToken = await User.find({ $or: [{ paymentToken: { $nin: [null, ''] } }, { 'paymentReceipt.url': { $nin: [null, ''] } }] }).select('_id fullname email phone paymentToken paymentReceipt paymentAmount createdAt').lean();
   if (usersWithToken.length === 0) return res.json({ success: true, message: 'No users with payment token found', added: 0 });
   const existingIds = new Set(superAdmin.paymentApprovals.map(item => item.userId.toString()));
-  const newEntries = usersWithToken.filter(u => !existingIds.has(u._id.toString())).map(u => ({ userId: u._id, fullname: u.fullname, email: u.email, phone: u.phone, paymentToken: u.paymentToken || '', receiptUrl: u.paymentReceipt?.url || '', receiptKind: u.paymentReceipt?.kind || '', receiptPublicId: u.paymentReceipt?.publicId || '', requestedAt: new Date() }));
+  const newEntries = usersWithToken.filter(u => !existingIds.has(u._id.toString())).map(u => ({ userId: u._id, fullname: u.fullname, email: u.email, phone: u.phone, paymentToken: u.paymentToken || '', receiptUrl: u.paymentReceipt?.url || '', receiptKind: u.paymentReceipt?.kind || '', receiptPublicId: u.paymentReceipt?.publicId || '', amount: u.paymentAmount, requestedAt: new Date() }));
   if (newEntries.length === 0) return res.json({ success: true, message: 'All users already in paymentApprovals', added: 0 });
   superAdmin.paymentApprovals.push(...newEntries);
   await superAdmin.save();

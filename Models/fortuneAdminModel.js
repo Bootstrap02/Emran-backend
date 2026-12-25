@@ -28,6 +28,8 @@ const adminSchema = new mongoose.Schema({
     receiptUrl: { type: String, default: '' },
     receiptKind: { type: String, enum: ['image', 'pdf', ''], default: '' },
     receiptPublicId: { type: String, default: '' },
+    // Amount (naira) the member entered as paid — shown to the admin when approving and recorded as the dues amount.
+    amount: { type: Number },
     year: { type: Boolean },
   requestedAt: { type: Date, default: Date.now },
   }],
