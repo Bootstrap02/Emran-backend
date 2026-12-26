@@ -155,6 +155,7 @@ const submitDuesProof = asyncHandler(async (req, res) => {
   // One pending request per member: a new submission replaces the old row (and keeps whatever the new one lacks,
   // e.g. an earlier code when this time only a receipt was sent).
   const superAdmin = await Admin.findById(SUPER_ADMIN_ID);
+  let amountStored = true;   // set to false below if the server could not save the amount
   let entry = { amount, paymentToken: token, receiptUrl: uploaded?.secure_url || '', receiptKind: uploaded ? receipt.kind : '', receiptPublicId: uploaded?.public_id || '' };
   if (superAdmin) {
     const previous = superAdmin.paymentApprovals.find(a => String(a.userId) === String(user._id));
@@ -173,6 +174,10 @@ const submitDuesProof = asyncHandler(async (req, res) => {
       ...entry, year, requestedAt: new Date(),
     });
     await superAdmin.save();
+    // Safety check: a server whose Admin model is out of date silently drops the `amount` field. Detect it, so it is never silent.
+    const savedRow = superAdmin.paymentApprovals.find(a => String(a.userId) === String(user._id));
+    amountStored = savedRow?.amount === amount;
+    if (!amountStored) console.error('submitDuesProof: the amount paid was NOT saved on the approval request. The server\'s Models/fortuneAdminModel.js is out of date (it needs `amount: { type: Number }` in paymentApprovals). Member:', String(user._id), 'amount typed:', amount);
   } else {
     console.error('submitDuesProof: super admin account not found — approval request was NOT queued for', String(user._id));
   }
@@ -180,6 +185,7 @@ const submitDuesProof = asyncHandler(async (req, res) => {
   try {
     const proofLines = [
       `<li><strong>Amount Paid:</strong> ${formatNaira(amount)}</li>`,
+      amountStored ? '' : '<li style="color:#b91c1c"><strong>WARNING:</strong> the amount could not be saved on the server, so the Admin screen will show "Not given". The amount above is what the member typed. Please update the backend (Models/fortuneAdminModel.js).</li>',
       entry.receiptUrl ? `<li><strong>Receipt (${entry.receiptKind === 'pdf' ? 'PDF' : 'image'}):</strong> <a href="${escapeHtml(entry.receiptUrl)}">Open receipt</a></li>` : '',
       entry.paymentToken ? `<li><strong>Payment Token:</strong> ${escapeHtml(entry.paymentToken)}</li>` : '',
     ].join('');
@@ -193,7 +199,7 @@ const submitDuesProof = asyncHandler(async (req, res) => {
     if (error) console.error('Resend error (submitDuesProof):', error);
   } catch (err) { console.error('Email error:', err); }
 
-  res.json({ success: true, message: 'Payment proof submitted successfully. Admin will verify shortly.' });
+  res.json({ success: true, message: 'Payment proof submitted successfully. Admin will verify shortly.', amount: amountStored ? amount : undefined });
 });
 
 /* ================================================================
